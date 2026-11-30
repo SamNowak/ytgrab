@@ -9,3 +9,7 @@ yt_transcripts/
 # your own link lists and cookies (keep links.example.txt)
 links.txt
 *cookies*.txt
+
+# environment / proxy credentials (keep .env.example)
+.env
+.env.local

@@ -32,6 +32,94 @@ try:
 except ImportError as exc:  # pragma: no cover
     sys.exit(f"Missing dependency ({exc.name}). Run ./install.sh or: pip install yt-dlp youtube-transcript-api")
 
+# --------------------------------------------------------------------- proxy
+
+PROXYSCRAPE_HOST = "rp.proxyscrape.com"
+PROXYSCRAPE_PORT = "6060"
+
+
+def _load_dotenv():
+    """Load a .env file (or .env.local) next to the script, if present.
+    Keeps proxy credentials out of command history / github."""
+    script_dir = Path(__file__).resolve().parent
+    for candidate in (".env.local", ".env"):
+        env_file = script_dir / candidate
+        if env_file.exists():
+            with open(env_file, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key, value = key.strip(), value.strip()
+                    # strip optional quotes
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                        value = value[1:-1]
+                    os.environ.setdefault(key, value)
+
+
+def build_proxy_url(proxy_arg):
+    """Build a proxy URL from --proxy argument or environment variables.
+
+    Accepts (in priority order):
+      1. --proxy CLI argument (full URL or user:pass)
+      2. $YTGRAB_PROXY environment variable (full URL or user:pass)
+      3. $YTGRAB_PROXY_USER + $YTGRAB_PROXY_PASS (assumes ProxyScrape residential)
+    """
+    # CLI argument takes priority
+    if proxy_arg:
+        source = proxy_arg
+    elif os.environ.get("YTGRAB_PROXY"):
+        source = os.environ["YTGRAB_PROXY"]
+    elif os.environ.get("YTGRAB_PROXY_USER") and os.environ.get("YTGRAB_PROXY_PASS"):
+        user = os.environ["YTGRAB_PROXY_USER"]
+        passwd = os.environ["YTGRAB_PROXY_PASS"]
+        return f"http://{user}:{passwd}@{PROXYSCRAPE_HOST}:{PROXYSCRAPE_PORT}"
+    else:
+        return None
+
+    # Already a full URL
+    if "://" in source:
+        return source
+    # Short form user:pass -> ProxyScrape residential proxy
+    if ":" in source:
+        user, _, passwd = source.partition(":")
+        if not user or not passwd:
+            return None
+        return f"http://{user}:{passwd}@{PROXYSCRAPE_HOST}:{PROXYSCRAPE_PORT}"
+    return None
+
+
+def _apply_proxy_for_transcript_api(proxy_url):
+    """Monkey-patch urllib so youtube_transcript_api routes through the proxy.
+    The library doesn't have native proxy support, so we set the environment
+    variable (urllib respects it) and also patch the opener directly."""
+    import urllib.request
+
+    if not proxy_url:
+        # Restore default opener if we patched it
+        if hasattr(_apply_proxy_for_transcript_api, "_original_opener"):
+            urllib.request._opener = _apply_proxy_for_transcript_api._original_opener
+        return
+
+    # Save original opener for restoration
+    if not hasattr(_apply_proxy_for_transcript_api, "_original_opener"):
+        _apply_proxy_for_transcript_api._original_opener = urllib.request._opener
+
+    env_proxy = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+    if not env_proxy:
+        os.environ["http_proxy"] = proxy_url
+        os.environ["HTTP_PROXY"] = proxy_url
+
+    proxy = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    opener = urllib.request.build_opener(proxy)
+    urllib.request.install_opener(opener)
+
+
+_load_dotenv()
+
 DEFAULT_OUT = os.environ.get("YTGRAB_DIR", str(Path.home() / "yt_transcripts"))
 DEFAULT_COUNT = 10
 
@@ -341,6 +429,12 @@ class Grabber:
         }
         if args.cookies:
             base["cookiefile"] = os.path.expanduser(args.cookies)
+        # --- proxy setup ---
+        proxy_url = build_proxy_url(getattr(args, "proxy", None) or "")
+        if proxy_url:
+            base["proxy"] = proxy_url
+            _apply_proxy_for_transcript_api(proxy_url)
+        # -------------------
         self.ydl = yt_dlp.YoutubeDL(base)
         self.api = YouTubeTranscriptApi()
         self.stats = {"saved": 0, "skipped": 0, "no_transcript": 0, "blocked": 0, "failed": 0}
@@ -534,6 +628,7 @@ def main():
     p.add_argument("--overwrite", action="store_true", help="re-grab videos that were already saved")
     p.add_argument("--cookies", help="cookies.txt (Netscape format) for age-restricted/members videos")
     p.add_argument("-v", "--verbose", action="store_true", help="show yt-dlp messages")
+    p.add_argument("--proxy", help="proxy URL or credentials (user:pass) for ProxyScrape")
     args = p.parse_args()
 
     interactive = sys.stdin.isatty()
